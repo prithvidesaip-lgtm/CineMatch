@@ -1,0 +1,73 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="theme-color" content="#090b12">
+  <title>CineMatch — Find your next watch</title>
+  <link rel="preconnect" href="https://image.tmdb.org">
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+<header class="topbar">
+  <a class="brand" href="#"><span class="brand-mark">C</span> CineMatch</a>
+  <nav><a href="#home">Home</a><a href="#discover">Discover</a><a href="#ai">AI Picks</a><a href="#watchlist">Watchlist</a></nav>
+  <div class="search-wrap"><input id="searchInput" placeholder="Search movies & series..." autocomplete="off"><button id="searchBtn" aria-label="Search">⌕</button></div>
+</header>
+<main>
+  <section id="home" class="hero">
+    <div class="hero-content">
+      <p class="eyebrow">YOUR NEXT STORY STARTS HERE</p>
+      <h1>Not sure what to<br><span>watch tonight?</span></h1>
+      <p class="hero-copy">Discover movies and series picked around your taste, your mood, and your moment.</p>
+      <div class="hero-actions"><a class="btn primary" href="#ai">Find my next watch</a><a class="btn ghost" href="#discover">Explore titles</a></div>
+    </div>
+    <div class="hero-orbit"><div class="orbit-core">CM</div><span class="orbit-dot one"></span><span class="orbit-dot two"></span><span class="orbit-dot three"></span></div>
+  </section>
+
+  <section class="section" id="trendingSection">
+    <div class="section-heading"><div><p class="eyebrow">WHAT'S HOT</p><h2>Trending this week</h2></div><span class="subtle">Popular with viewers right now</span></div>
+    <div id="trending" class="poster-grid"><div class="loading">Loading titles...</div></div>
+  </section>
+
+  <section class="section" id="discover">
+    <div class="section-heading"><div><p class="eyebrow">EXPLORE YOUR WAY</p><h2>Discover something new</h2></div></div>
+    <div class="filter-row">
+      <select id="discoverType"><option value="movie">Movies</option><option value="tv">Series</option></select>
+      <select id="genreSelect"><option value="">All genres</option></select>
+      <button class="btn primary small" id="discoverBtn">Explore</button>
+    </div>
+    <div id="discoverResults" class="poster-grid"><p class="subtle">Choose a category and explore.</p></div>
+  </section>
+
+  <section class="section ai-section" id="ai">
+    <div class="section-heading"><div><p class="eyebrow">A LITTLE HELP FROM AI</p><h2>Tell us your vibe</h2><p class="subtle">Describe what you want to watch. CineMatch will select from real TMDB titles.</p></div></div>
+    <div class="ai-panel">
+      <label for="aiPrompt">What are you in the mood for?</label>
+      <textarea id="aiPrompt" maxlength="500" placeholder="Example: A clever mystery with unexpected twists, not too scary..."></textarea>
+      <div class="ai-controls"><div class="moods" id="moods">
+        <button class="mood" data-mood="Feel-good">☀ Feel-good</button><button class="mood" data-mood="Mind-bending">◈ Mind-bending</button><button class="mood" data-mood="Adventurous">✦ Adventurous</button><button class="mood" data-mood="Romantic">♡ Romantic</button><button class="mood" data-mood="Suspenseful">⌁ Suspenseful</button><button class="mood" data-mood="Comfort watch">☕ Comfort watch</button>
+      </div><select id="aiType"><option value="all">Movies & series</option><option value="movie">Movies only</option><option value="tv">Series only</option></select></div>
+      <button class="btn primary" id="recommendBtn">Find recommendations <span>→</span></button>
+      <p class="subtle tiny">AI recommendations are suggestions, not guarantees. Provider availability is checked separately using TMDB.</p>
+    </div>
+    <div id="aiResults" class="poster-grid"></div>
+  </section>
+
+  <section class="section" id="watchlist">
+    <div class="section-heading"><div><p class="eyebrow">SAVE FOR LATER</p><h2>Your watchlist</h2></div><span class="subtle">Saved on this device and browser</span></div>
+    <div id="watchlistResults" class="poster-grid"><p class="subtle">Your watchlist is empty. Save a title using the bookmark button.</p></div>
+  </section>
+</main>
+<footer><div class="brand"><span class="brand-mark">C</span> CineMatch</div><p>Find it. Love it. Watch it.</p><p class="tiny">CineMatch does not stream or host movies or shows. Availability may change; always confirm with the provider.</p><p class="tiny">This product uses the TMDB API but is not endorsed or certified by TMDB.</p></footer>
+
+<div class="modal-backdrop" id="modal">
+  <div class="modal">
+    <button class="modal-close" id="modalClose" aria-label="Close">×</button>
+    <div id="modalContent"></div>
+  </div>
+</div>
+<div class="toast" id="toast"></div>
+<script src="{{ url_for('static', filename='app.js') }}"></script>
+</body>
+</html>
