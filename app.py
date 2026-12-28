@@ -395,9 +395,11 @@ def search():
 
     try:
 
-        query = request.args.get(
-            "query",
-            ""
+        # FIX: Accept both "query" and "q".
+        query = (
+            request.args.get("query")
+            or request.args.get("q")
+            or ""
         ).strip()
 
         if not query:
