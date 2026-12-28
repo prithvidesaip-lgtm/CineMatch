@@ -1,6 +1,6 @@
+
 import os
 import json
-import time
 import logging
 import requests
 
@@ -22,17 +22,24 @@ logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 TMDB_BASE = "https://api.themoviedb.org/3"
-GEMINI_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
+GROQ_CHAT_URL = "https://api.groq.com/openai/v1/chat/completions"
+
+# API keys are loaded only from environment variables.
+# Never expose them to the frontend or logs.
 
 TMDB_READ_ACCESS_TOKEN = os.getenv("TMDB_READ_ACCESS_TOKEN")
-TMDB_API_KEY = os.getenv("TMDB_API_KEY")
-GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
+GROQ_API_KEY = os.getenv("GROQ_API_KEY")
 
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
+GROQ_MODEL = os.getenv(
+    "GROQ_MODEL",
+    "openai/gpt-oss-120b"
+)
+
 DEFAULT_REGION = "IN"
 
 RATELIMIT_STORAGE_URI = os.getenv(
-    "RATELIMIT_STORAGE_URI", "memory://"
+    "RATELIMIT_STORAGE_URI",
+    "memory://"
 )
 
 limiter = Limiter(
@@ -44,40 +51,14 @@ limiter = Limiter(
 
 session = requests.Session()
 
-# --------------------------------------------------
-# SIMPLE CACHE
-# --------------------------------------------------
-
-_cache = {}
-CACHE_DURATION = 300
-
-
-def cache_get(key):
-    item = _cache.get(key)
-
-    if not item:
-        return None
-
-    value, timestamp = item
-
-    if time.time() - timestamp > CACHE_DURATION:
-        _cache.pop(key, None)
-        return None
-
-    return value
-
-
-def cache_set(key, value):
-    _cache[key] = (value, time.time())
-
 
 # --------------------------------------------------
 # SAFE ERROR HANDLING
 # --------------------------------------------------
 
 def safe_api_error(service, exc):
-    # Do not log exception messages or request URLs:
-    # they may contain sensitive information.
+    # Never log exception messages, URLs, headers,
+    # request details, or upstream response bodies.
     logger.error(
         "%s request failed (%s)",
         service,
@@ -85,7 +66,10 @@ def safe_api_error(service, exc):
     )
 
     return jsonify({
-        "error": f"{service} is temporarily unavailable. Please try again."
+        "error": (
+            f"{service} is temporarily unavailable. "
+            "Please try again."
+        )
     }), 503
 
 
@@ -94,111 +78,108 @@ def safe_api_error(service, exc):
 # --------------------------------------------------
 
 def tmdb_get(endpoint, params=None):
-    if not TMDB_READ_ACCESS_TOKEN and not TMDB_API_KEY:
-        raise RuntimeError("TMDB credentials are not configured")
 
-    params = dict(params or {})
+    if not TMDB_READ_ACCESS_TOKEN:
+        raise RuntimeError(
+            "TMDB credentials are not configured"
+        )
 
     headers = {
-        "accept": "application/json"
-    }
-
-    if TMDB_READ_ACCESS_TOKEN:
-        headers["Authorization"] = (
+        "accept": "application/json",
+        "Authorization": (
             f"Bearer {TMDB_READ_ACCESS_TOKEN}"
         )
-    else:
-        params["api_key"] = TMDB_API_KEY
+    }
 
     response = session.get(
         f"{TMDB_BASE}/{endpoint.lstrip('/')}",
         headers=headers,
-        params=params,
-        timeout=20
+        params=dict(params or {}),
+        timeout=(10, 20)
     )
 
     response.raise_for_status()
+
     return response.json()
 
 
 # --------------------------------------------------
-# GEMINI API
+# GROQ AI API
 # --------------------------------------------------
 
-def gemini_generate(prompt):
-    if not GEMINI_API_KEY:
-        raise RuntimeError("Gemini credentials are not configured")
+def groq_generate(prompt):
 
-    url = (
-        f"{GEMINI_BASE}/{GEMINI_MODEL}:generateContent"
-    )
+    if not GROQ_API_KEY:
+        raise RuntimeError(
+            "Groq credentials are not configured"
+        )
 
     headers = {
         "Content-Type": "application/json",
-        "x-goog-api-key": GEMINI_API_KEY
+        "Authorization": f"Bearer {GROQ_API_KEY}"
     }
 
     payload = {
-        "contents": [
+        "model": GROQ_MODEL,
+
+        "messages": [
             {
-                "parts": [
-                    {"text": prompt}
-                ]
+                "role": "system",
+                "content": (
+                    "You are CineMatch. Follow the user's "
+                    "instructions and return only valid JSON. "
+                    "Do not use Markdown fences."
+                )
+            },
+            {
+                "role": "user",
+                "content": prompt
             }
         ],
-        "generationConfig": {
-            "temperature": 0.7,
-            "responseMimeType": "application/json"
+
+        "temperature": 0.7,
+
+        "max_completion_tokens": 1800,
+
+        "include_reasoning": False,
+
+        # Request valid JSON output from Groq.
+        "response_format": {
+            "type": "json_object"
         }
     }
 
-    # Retry temporary server errors.
-    for attempt in range(3):
-        try:
-            response = session.post(
-                url,
-                headers=headers,
-                json=payload,
-                timeout=45
-            )
+    response = session.post(
+        GROQ_CHAT_URL,
+        headers=headers,
+        json=payload,
+        timeout=(10, 45)
+    )
 
-            if response.status_code in (500, 502, 503, 504):
-                if attempt < 2:
-                    time.sleep(2 ** attempt)
-                    continue
+    response.raise_for_status()
 
-            response.raise_for_status()
+    data = response.json()
 
-            data = response.json()
+    choices = data.get("choices", [])
 
-            candidates = data.get("candidates", [])
+    if not choices:
+        raise ValueError(
+            "Groq returned no choices"
+        )
 
-            if not candidates:
-                raise ValueError("Gemini returned no candidates")
+    message = choices[0].get("message", {})
 
-            parts = (
-                candidates[0]
-                .get("content", {})
-                .get("parts", [])
-            )
+    generated_text = message.get("content", "")
 
-            text = "".join(
-                part.get("text", "")
-                for part in parts
-            ).strip()
+    if (
+        not generated_text
+        or not generated_text.strip()
+    ):
+        raise ValueError(
+            "Groq returned empty content"
+        )
 
-            if not text:
-                raise ValueError("Gemini returned empty text")
-
-            return text
-
-        except requests.RequestException:
-            if attempt < 2:
-                time.sleep(2 ** attempt)
-                continue
-            raise
-
-    raise RuntimeError("Gemini request failed")
+    return generated_text.strip()
 
 
 # --------------------------------------------------
@@ -206,18 +187,22 @@ def gemini_generate(prompt):
 # --------------------------------------------------
 
 def get_region():
+
+    body = request.get_json(silent=True) or {}
+
     region = (
         request.args.get("region")
-        or request.json.get("region")
-        if request.is_json
-        else request.args.get("region")
+        or body.get("region")
     )
 
-    return (region or DEFAULT_REGION).upper()
+    return str(
+        region or DEFAULT_REGION
+    ).upper()
 
 
 def get_media_type(value):
-    value = (value or "movie").lower()
+
+    value = str(value or "movie").lower()
 
     if value not in ("movie", "tv", "all"):
         return "movie"
@@ -231,6 +216,7 @@ def get_media_type(value):
 
 @app.route("/")
 def home():
+
     return render_template("index.html")
 
 
@@ -240,6 +226,7 @@ def home():
 
 @app.route("/health")
 def health():
+
     return jsonify({
         "status": "ok",
         "app": "CineMatch"
@@ -252,12 +239,17 @@ def health():
 
 @app.route("/api/config")
 def config():
+
     return jsonify({
         "app_name": "CineMatch",
         "region": DEFAULT_REGION,
-        "ai_enabled": bool(GEMINI_API_KEY),
+
+        # Only boolean values are exposed.
+        # Actual API keys remain server-side.
+        "ai_enabled": bool(GROQ_API_KEY),
+
         "tmdb_enabled": bool(
-            TMDB_READ_ACCESS_TOKEN or TMDB_API_KEY
+            TMDB_READ_ACCESS_TOKEN
         )
     })
 
@@ -268,12 +260,17 @@ def config():
 
 @app.route("/api/trending")
 def trending():
+
     try:
+
         media_type = get_media_type(
             request.args.get("media_type", "all")
         )
 
-        page = max(1, int(request.args.get("page", 1)))
+        page = max(
+            1,
+            int(request.args.get("page", 1))
+        )
 
         data = tmdb_get(
             f"trending/{media_type}/week",
@@ -286,7 +283,11 @@ def trending():
         return jsonify(data)
 
     except Exception as exc:
-        return safe_api_error("Trending", exc)
+
+        return safe_api_error(
+            "Trending",
+            exc
+        )
 
 
 # --------------------------------------------------
@@ -295,7 +296,9 @@ def trending():
 
 @app.route("/api/genres")
 def genres():
+
     try:
+
         media_type = get_media_type(
             request.args.get("media_type", "movie")
         )
@@ -305,13 +308,19 @@ def genres():
 
         data = tmdb_get(
             f"genre/{media_type}/list",
-            {"language": "en"}
+            {
+                "language": "en"
+            }
         )
 
         return jsonify(data)
 
     except Exception as exc:
-        return safe_api_error("Genres", exc)
+
+        return safe_api_error(
+            "Genres",
+            exc
+        )
 
 
 # --------------------------------------------------
@@ -320,7 +329,9 @@ def genres():
 
 @app.route("/api/discover")
 def discover():
+
     try:
+
         media_type = get_media_type(
             request.args.get("media_type", "movie")
         )
@@ -328,14 +339,21 @@ def discover():
         if media_type == "all":
             media_type = "movie"
 
-        page = max(1, int(request.args.get("page", 1)))
+        page = max(
+            1,
+            int(request.args.get("page", 1))
+        )
 
         params = {
             "page": page,
+
             "sort_by": request.args.get(
-                "sort_by", "popularity.desc"
+                "sort_by",
+                "popularity.desc"
             ),
+
             "language": "en-US",
+
             "region": get_region()
         }
 
@@ -347,6 +365,7 @@ def discover():
             "vote_count.gte",
             "with_original_language"
         ):
+
             value = request.args.get(field)
 
             if value:
@@ -360,7 +379,11 @@ def discover():
         return jsonify(data)
 
     except Exception as exc:
-        return safe_api_error("Discovery", exc)
+
+        return safe_api_error(
+            "Discovery",
+            exc
+        )
 
 
 # --------------------------------------------------
@@ -369,22 +392,37 @@ def discover():
 
 @app.route("/api/search")
 def search():
+
     try:
-        query = request.args.get("query", "").strip()
+
+        query = request.args.get(
+            "query",
+            ""
+        ).strip()
 
         if not query:
+
             return jsonify({
                 "error": "Please enter a search term."
             }), 400
 
-        media_type = get_media_type(
-            request.args.get("media_type", "multi")
+        requested_type = str(
+            request.args.get(
+                "media_type",
+                "multi"
+            )
+        ).lower()
+
+        media_type = (
+            "multi"
+            if requested_type in ("multi", "all")
+            else get_media_type(requested_type)
         )
 
-        if media_type == "all":
-            media_type = "multi"
-
-        page = max(1, int(request.args.get("page", 1)))
+        page = max(
+            1,
+            int(request.args.get("page", 1))
+        )
 
         data = tmdb_get(
             f"search/{media_type}",
@@ -400,7 +438,11 @@ def search():
         return jsonify(data)
 
     except Exception as exc:
-        return safe_api_error("Search", exc)
+
+        return safe_api_error(
+            "Search",
+            exc
+        )
 
 
 # --------------------------------------------------
@@ -411,10 +453,13 @@ def search():
     "/api/providers/<media_type>/<int:item_id>"
 )
 def providers(media_type, item_id):
+
     try:
-        media_type = get_media_type(media_type)
+
+        media_type = str(media_type).lower()
 
         if media_type not in ("movie", "tv"):
+
             return jsonify({
                 "error": "Invalid media type."
             }), 400
@@ -424,6 +469,7 @@ def providers(media_type, item_id):
         )
 
         results = data.get("results", {})
+
         region = get_region()
 
         return jsonify({
@@ -433,20 +479,32 @@ def providers(media_type, item_id):
         })
 
     except Exception as exc:
-        return safe_api_error("Streaming providers", exc)
+
+        return safe_api_error(
+            "Streaming providers",
+            exc
+        )
 
 
 # --------------------------------------------------
 # AI RECOMMENDATIONS
 # --------------------------------------------------
 
-@app.route("/api/recommend", methods=["POST"])
+@app.route(
+    "/api/recommend",
+    methods=["POST"]
+)
 @limiter.limit("10 per minute")
 def recommend():
+
     try:
+
         body = request.get_json(silent=True) or {}
 
-        mood = str(body.get("mood", "")).strip()
+        mood = str(
+            body.get("mood", "")
+        ).strip()
+
         media_type = get_media_type(
             body.get("media_type", "movie")
         )
@@ -455,25 +513,47 @@ def recommend():
             body.get("region", DEFAULT_REGION)
         ).upper()
 
+        # Validate mood.
+
         if not mood:
+
             return jsonify({
                 "error": "Please describe your mood."
             }), 400
 
         if len(mood) > 500:
+
             return jsonify({
-                "error": "Your mood description is too long."
+                "error": (
+                    "Your mood description is too long."
+                )
             }), 400
 
         if media_type == "all":
             media_type = "movie"
 
-        if not GEMINI_API_KEY:
+        # Check credentials.
+
+        if not GROQ_API_KEY:
+
             return jsonify({
-                "error": "AI recommendations are not configured."
+                "error": (
+                    "AI recommendations are not configured."
+                )
             }), 503
 
-        # Get candidate titles from TMDB.
+        if not TMDB_READ_ACCESS_TOKEN:
+
+            return jsonify({
+                "error": (
+                    "Movie database is not configured."
+                )
+            }), 503
+
+        # --------------------------------------------------
+        # FETCH TMDB CANDIDATES
+        # --------------------------------------------------
+
         candidates = tmdb_get(
             f"discover/{media_type}",
             {
@@ -486,28 +566,53 @@ def recommend():
         ).get("results", [])
 
         if not candidates:
+
             return jsonify({
-                "error": "No titles were found. Please try again."
+                "error": (
+                    "No titles were found. Please try again."
+                )
             }), 404
 
-        # Send only TMDB candidates to Gemini.
+        # --------------------------------------------------
+        # PREPARE CANDIDATES FOR GROQ
+        # --------------------------------------------------
+
         candidate_list = []
 
         for item in candidates[:30]:
+
             candidate_list.append({
+
                 "id": item.get("id"),
+
                 "title": (
                     item.get("title")
                     or item.get("name")
                 ),
-                "overview": item.get("overview", ""),
+
+                "overview": item.get(
+                    "overview",
+                    ""
+                ),
+
                 "release_date": (
                     item.get("release_date")
                     or item.get("first_air_date")
                 ),
-                "vote_average": item.get("vote_average"),
-                "genre_ids": item.get("genre_ids", [])
+
+                "vote_average": item.get(
+                    "vote_average"
+                ),
+
+                "genre_ids": item.get(
+                    "genre_ids",
+                    []
+                )
             })
+
+        # --------------------------------------------------
+        # BUILD AI PROMPT
+        # --------------------------------------------------
 
         prompt = f"""
 You are CineMatch, an intelligent movie and TV recommendation assistant.
@@ -523,6 +628,7 @@ Here are the available titles from TMDB:
 Choose up to 8 titles that best match the user's mood.
 
 IMPORTANT RULES:
+
 1. Recommend ONLY titles present in the supplied TMDB list.
 2. Never invent titles or TMDB IDs.
 3. Use the exact TMDB ID for each recommendation.
@@ -543,16 +649,42 @@ Use this exact JSON structure:
 }}
 """
 
-        ai_response = gemini_generate(prompt)
+        # --------------------------------------------------
+        # GET GROQ RESPONSE
+        # --------------------------------------------------
 
-        # Extract JSON safely.
+        ai_response = groq_generate(prompt)
+
+        # --------------------------------------------------
+        # PARSE JSON
+        # --------------------------------------------------
+
         cleaned = ai_response.strip()
 
         if cleaned.startswith("```"):
-            cleaned = cleaned.split("\n", 1)[-1]
-            cleaned = cleaned.rsplit("```", 1)[0].strip()
+
+            cleaned = cleaned.split(
+                "\n",
+                1
+            )[-1]
+
+            cleaned = cleaned.rsplit(
+                "```",
+                1
+            )[0].strip()
 
         result = json.loads(cleaned)
+
+        if not isinstance(result, dict):
+            raise json.JSONDecodeError(
+                "Invalid response structure",
+                cleaned,
+                0
+            )
+
+        # --------------------------------------------------
+        # VALIDATE RECOMMENDATION IDS
+        # --------------------------------------------------
 
         valid_ids = {
             item.get("id")
@@ -561,9 +693,19 @@ Use this exact JSON structure:
 
         recommendations = []
 
-        for recommendation in result.get(
-            "recommendations", []
-        ):
+        ai_recommendations = result.get(
+            "recommendations",
+            []
+        )
+
+        if not isinstance(ai_recommendations, list):
+            ai_recommendations = []
+
+        for recommendation in ai_recommendations:
+
+            if not isinstance(recommendation, dict):
+                continue
+
             item_id = recommendation.get("id")
 
             if item_id not in valid_ids:
@@ -580,33 +722,60 @@ Use this exact JSON structure:
             if not original:
                 continue
 
-            original["reason"] = str(
-                recommendation.get("reason", "")
-            )
+            # Copy the original TMDB result.
+            # Do not modify the original candidate.
+            matched_item = dict(original)
 
-            recommendations.append(original)
+            matched_item["reason"] = str(
+                recommendation.get(
+                    "reason",
+                    ""
+                )
+            )[:500]
+
+            recommendations.append(matched_item)
 
             if len(recommendations) >= 8:
                 break
 
+        # --------------------------------------------------
+        # SEND RESPONSE TO FRONTEND
+        # --------------------------------------------------
+
         return jsonify({
-            "message": result.get(
-                "message",
-                "Here are some recommendations for your mood."
-            ),
+
+            "message": str(
+                result.get(
+                    "message",
+                    "Here are some recommendations for your mood."
+                )
+            )[:500],
+
             "recommendations": recommendations,
+
             "total_results": len(recommendations)
+
         })
 
     except json.JSONDecodeError:
-        logger.error("Gemini returned invalid JSON")
+
+        logger.error(
+            "Groq returned invalid JSON"
+        )
 
         return jsonify({
-            "error": "The AI could not process the recommendations. Please try again."
+            "error": (
+                "The AI could not process the recommendations. "
+                "Please try again."
+            )
         }), 503
 
     except Exception as exc:
-        return safe_api_error("Recommendations", exc)
+
+        return safe_api_error(
+            "Recommendations",
+            exc
+        )
 
 
 # --------------------------------------------------
@@ -615,8 +784,12 @@ Use this exact JSON structure:
 
 @app.errorhandler(429)
 def rate_limit_error(error):
+
     return jsonify({
-        "error": "Too many requests. Please wait a little and try again."
+        "error": (
+            "Too many requests. "
+            "Please wait a little and try again."
+        )
     }), 429
 
 
@@ -626,10 +799,16 @@ def rate_limit_error(error):
 
 @app.errorhandler(500)
 def internal_error(error):
-    logger.error("An internal server error occurred")
+
+    logger.error(
+        "An internal server error occurred"
+    )
 
     return jsonify({
-        "error": "Something went wrong. Please try again later."
+        "error": (
+            "Something went wrong. "
+            "Please try again later."
+        )
     }), 500
 
 
@@ -638,7 +817,10 @@ def internal_error(error):
 # --------------------------------------------------
 
 if __name__ == "__main__":
-    port = int(os.environ.get("PORT", 5000))
+
+    port = int(
+        os.environ.get("PORT", 5000)
+    )
 
     app.run(
         host="0.0.0.0",
